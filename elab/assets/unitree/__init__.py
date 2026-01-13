@@ -1,0 +1,1 @@
+from elab.assets.unitree.g1_cfg import *

@@ -1,0 +1,430 @@
+# elab/envs/base/base_env_cfg_o1.py
+
+from __future__ import annotations
+
+import math
+import isaaclab.sim as sim_utils
+from isaaclab.assets import ArticulationCfg, AssetBaseCfg
+from isaaclab.envs import DirectRLEnvCfg
+from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.sim import SimulationCfg
+from isaaclab.terrains import TerrainImporterCfg
+from isaaclab.utils import configclass
+
+from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import RewardTermCfg as RewTerm
+from isaaclab.managers import SceneEntityCfg
+from isaaclab.utils.assets import ISAACLAB_NUCLEUS_DIR, ISAAC_NUCLEUS_DIR
+
+from isaaclab.utils.noise import NoiseModelCfg, UniformNoiseCfg
+from isaaclab.sensors import ContactSensorCfg
+
+from isaaclab.managers import TerminationTermCfg as DoneTerm
+
+# Import your custom MDP modules
+# Assuming your directory structure is:
+# elab/envs/base/mdp/rewards.py
+# elab/envs/base/mdp/terminations.py
+# elab/envs/base/mdp/events.py  <-- New file created above
+import elab.envs.base.mdp.rewards as rew_mdp
+import elab.envs.base.mdp.terminations as term_mdp
+import elab.envs.base.mdp.events as event_mdp # Import the new events
+
+from elab.envs.base.base_cfg import *
+from elab.assets.westlake import WESTLAKE_O1_CFG as ROBOT_CFG
+
+# Import standard Isaac Lab MDP for basic randomizations
+import isaaclab.envs.mdp as isaac_mdp
+
+@configclass
+class EventCfg:
+    # ------------------------------------------------------
+    # 1. Physics Randomization (Simulates Morphology Changes)
+    # ------------------------------------------------------
+    body_mass_scale = EventTerm(
+        func=isaac_mdp.randomize_rigid_body_mass,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
+            "mass_distribution_params": (0.5, 1.5), # 50% to 150% mass (Simulates Size)
+            "operation": "scale",
+        },
+    )
+
+    body_com_add = EventTerm(
+        func=isaac_mdp.randomize_rigid_body_com,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
+            "com_range": {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (-0.05, 0.05)},
+        },
+    )
+    
+    body_material = EventTerm(
+        func=isaac_mdp.randomize_rigid_body_material,
+        mode="startup",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
+            "static_friction_range": (0.4, 1.2),
+            "dynamic_friction_range": (0.4, 1.2),
+            "restitution_range": (0.0, 0.1),
+            "num_buckets": 256,
+        },
+    )
+
+    # ------------------------------------------------------
+    # 2. Topology Randomization (Simulates Joint Removal)
+    # ------------------------------------------------------
+    topology_randomization = EventTerm(
+        func=event_mdp.randomize_topology_lock,
+        mode="reset",
+        params={
+            # Specify joints that can potentially be removed/locked
+            # e.g., knees, ankles, wrists. 
+            # This simulates a robot with fewer DoFs.
+            "asset_cfg": SceneEntityCfg("robot", joint_names=[".*knee.*", ".*ankle.*", ".*wrist.*"]), 
+            "lock_probability": 0.2, # 20% chance to lock these joints per episode
+        },
+    )
+
+    # ------------------------------------------------------
+    # 3. Standard Resets & Disturbances
+    # ------------------------------------------------------
+    reset_base = EventTerm(
+        func=isaac_mdp.reset_root_state_uniform,
+        mode="reset",
+        params={
+            "pose_range": {"x": (-0.5, 0.5), "y": (-0.5, 0.5), "z":(-0.01, 0.01), "yaw": (-3.14, 3.14)},
+            "velocity_range": {
+                "x": (-0.5, 0.5), "y": (-0.5, 0.5), "z": (-0.5, 0.5),
+                "roll": (-0.5, 0.5), "pitch": (-0.5, 0.5), "yaw": (-0.5, 0.5),
+            },
+        },
+    )
+
+    reset_joints_pos = EventTerm(
+        func=isaac_mdp.reset_joints_by_scale,
+        mode="reset",
+        params={
+            "position_range": (0.5, 1.5),
+            "velocity_range": (0.0, 0.0),
+        },
+    )
+    
+    # Disturbances
+    push_robot = EventTerm(
+        func=isaac_mdp.push_by_setting_velocity,
+        mode="interval",
+        interval_range_s=(5.0, 10.0),
+        params={"velocity_range": {"x": (-1.0, 1.0), "y": (-1.0, 1.0), "z": (-1.0, 1.0)}},
+    )
+
+@configclass
+class RewardCfg:
+    # Using your custom rewards from rew_mdp
+    # Weights are tuned based on your provided file
+    
+    # --- Alive & Basic ---
+    R0alive = RewTerm(func=rew_mdp.R0alive, weight=1.0)
+    R0termination = RewTerm(func=rew_mdp.R0termination, weight=-1.0)
+    
+    # --- Penalties (R0) ---
+    R0action_rate = RewTerm(func=rew_mdp.R0action_rate, weight=-0.05)
+    
+    R0collision = RewTerm(
+        func=rew_mdp.R0collision, 
+        weight=-1.0, 
+        params={"sensor_cfg": SceneEntityCfg("contact_sensor", body_names="(?!.*ankle.*).*"), "threshold": 1.0}
+    )
+    
+    R0feet_max_force = RewTerm(
+        func=rew_mdp.R0feet_max_force, 
+        weight=-0.1, 
+        params={"sensor_cfg": SceneEntityCfg("contact_sensor", body_names=".*ankle_roll.*"), "max_force": 800.0}
+    )
+    
+    R0feet_ori = RewTerm(
+        func=rew_mdp.R0feet_ori, 
+        weight=-1.0, 
+        params={"asset_cfg": SceneEntityCfg("robot", body_names=[".*ankle_roll.*"])}
+    )
+    
+    R0feet_slippage = RewTerm(
+        func=rew_mdp.R0feet_slippage, 
+        weight=-0.2, 
+        params={"asset_cfg": SceneEntityCfg("robot", body_names=".*ankle_roll.*"), "sensor_cfg": SceneEntityCfg("contact_sensor", body_names=".*ankle_roll.*")}
+    )
+    
+    R0joint_acc = RewTerm(func=rew_mdp.R0joint_acc, weight=-2.5e-7)
+    R0joint_pos_limits = RewTerm(func=rew_mdp.R0joint_pos_limits, weight=-5.0)
+    R0joint_vel = RewTerm(func=rew_mdp.R0joint_vel, weight=-1e-3)
+    R0joint_vel_limits = RewTerm(func=rew_mdp.R0joint_vel_limits, weight=-5.0, params={"soft_ratio": 0.85})
+    R0torque = RewTerm(func=rew_mdp.R0torque, weight=-1e-5)
+    R0torque_limits = RewTerm(func=rew_mdp.R0torque_limits, weight=-0.1)
+    R0power = RewTerm(func=rew_mdp.R0power, weight=-2e-4)
+
+    # --- Tracking & Task (R1) ---
+    R1base_ang_vel = RewTerm(func=rew_mdp.R1base_ang_vel, weight=-0.05)
+    R1base_lin_vel = RewTerm(func=rew_mdp.R1base_lin_vel, weight=-2.0)
+    
+    R1base_height = RewTerm(
+        func=rew_mdp.R1base_height, 
+        weight=-10.0, 
+        params={"target_height": 0.66}
+    )
+    
+    R1base_ori = RewTerm(func=rew_mdp.R1base_ori, weight=-10.0)
+    
+    R1feet_air_time = RewTerm(
+        func=rew_mdp.R1feet_air_time, 
+        weight=5.0, 
+        params={"sensor_cfg": SceneEntityCfg("contact_sensor", body_names=".*ankle_roll.*"), "threshold": 0.1}
+    )
+    
+    R1feet_distance = RewTerm(
+        func=rew_mdp.R1feet_distance, 
+        weight=10.0, 
+        params={"asset_cfg": SceneEntityCfg("robot", body_names=".*ankle_roll.*"), "threshold": 0.05}
+    )
+    
+    R1feet_swing_height_clearance = RewTerm(
+        func=rew_mdp.R1feet_swing_height_clearance, 
+        weight=1.0, 
+        params={"std": 0.05, "tanh_mult": 2.0, "target_height": 0.1, "asset_cfg": SceneEntityCfg("robot", body_names=".*ankle_roll.*")}
+    )
+    
+    R1hip_pos = RewTerm(
+        func=rew_mdp.R1hip_pos, 
+        weight=-1.0, 
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=".*hip_roll.*|.*hip_yaw.*")}
+    )
+    
+    R1stand_still = RewTerm(func=rew_mdp.R1stand_still, weight=-0.25)
+    
+    R1tracking_ang_vel = RewTerm(
+        func=rew_mdp.R1tracking_ang_vel, 
+        weight=2.0, 
+        params={"std": 0.5}
+    )
+    
+    R1tracking_lin_vel = RewTerm(
+        func=rew_mdp.R1tracking_lin_vel, 
+        weight=1.0, 
+        params={"std": 0.5}
+    )
+    
+    R1ujoint_pos = RewTerm(
+        func=rew_mdp.R1ujoint_pos, 
+        weight=-0.1, 
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=[".*shoulder.*", ".*elbow.*", ".*wrist.*"])}
+    )
+    
+    R1uwaist_pos = RewTerm(
+        func=rew_mdp.R1ujoint_pos, 
+        weight=-1.0, 
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=[".*waist.*"])}
+    )
+
+@configclass
+class TerminationsCfg:
+    time_out = DoneTerm(func=term_mdp.time_out, time_out=True)
+    base_contact = DoneTerm(
+        func=term_mdp.illegal_contact,
+        params={"sensor_cfg": SceneEntityCfg("contact_sensor", body_names="pelvis"), "threshold": 1.0},
+    )
+    bad_orientation = DoneTerm(
+        func=term_mdp.T1bad_roll_pitch,
+        params={"roll_limit": math.radians(45), "pitch_limit": math.radians(60)},
+    )
+
+@configclass
+class CommandsCfg:
+    cmd = isaac_mdp.UniformVelocityCommandCfg(
+        asset_name="robot",
+        resampling_time_range=(10.0, 10.0),
+        rel_standing_envs=0.2,
+        rel_heading_envs=1.0,
+        heading_command=True,
+        heading_control_stiffness=0.5,
+        debug_vis=True,
+        ranges=isaac_mdp.UniformVelocityCommandCfg.Ranges(
+            lin_vel_x=(-1.0, 1.0), lin_vel_y=(-0.5, 0.5), ang_vel_z=(-1.57, 1.57), heading=(-math.pi, math.pi)
+        ),
+    )
+
+@configclass
+class ActorCriticObservationCfg(ObservationCfg):
+    @configclass
+    class SelfObsCfg(ObsGroupCfg):
+        length = 32
+        # Note: 'size' must match your robot's DoF (e.g. 29 or 32)
+        # Assuming 29 based on your previous config
+        projected_gravity_b = ObsTermCfg(size=3, scale=1.0, noise=0.05 * 2)
+        root_ang_vel_b = ObsTermCfg(size=3, scale=0.25, noise=0.2 * 2)
+        joint_pos = ObsTermCfg(size=32, scale=1.0, noise=0.01 * 2)
+        joint_vel = ObsTermCfg(size=32, scale=0.05, noise=1.5 + 0.5)
+        actions = ObsTermCfg(size=32, scale=1.0, noise=0.0)
+
+    @configclass
+    class TaskObsCfg(ObsGroupCfg):
+        length = 1
+        cmd = ObsTermCfg(size=3, scale=[2.0, 2.0, 0.25], noise=0.0)
+
+    @configclass
+    class PrivilegedSelfObsCfg(ObsGroupCfg):
+        length = 32
+        # Adjust size based on Number of Bodies (e.g. 31 bodies * 3 = 93)
+        local_body_pos = ObsTermCfg(size=93, scale=1.0, noise=0.0)
+        body_lin_vel_w = ObsTermCfg(size=93, scale=2.0, noise=0.0)
+        body_ang_vel_w = ObsTermCfg(size=93, scale=0.25, noise=0.0)
+        body_contact_force = ObsTermCfg(size=93, scale=0.001, noise=0.0)
+
+    @configclass
+    class PrivilegedInfoCfg(ObsGroupCfg):
+        length = 1
+        kpkd = ObsTermCfg(size=2*32, scale=1.0, noise=0.0)
+        body_material = ObsTermCfg(size=3*40, scale=1.0, noise=0.0)
+        body_mass = ObsTermCfg(size=31, scale=1.0, noise=0.0)
+        body_com = ObsTermCfg(size=3*31, scale=1.0, noise=0.0)
+    
+    self_obs = SelfObsCfg()
+    task_obs = TaskObsCfg()
+    privileged_self_obs = PrivilegedSelfObsCfg()
+    privileged_info = PrivilegedInfoCfg()
+
+    actor = ["self_obs", "task_obs"]
+    critic = ["self_obs", "task_obs", "privileged_self_obs", "privileged_info"]
+
+@configclass
+class SceneCfg(InteractiveSceneCfg):
+    # Terrain
+    terrain = TerrainImporterCfg(
+        prim_path="/World/ground",
+        terrain_type="plane",
+        collision_group=-1,
+        physics_material=sim_utils.RigidBodyMaterialCfg(
+            friction_combine_mode="multiply",
+            restitution_combine_mode="multiply",
+            static_friction=1.0,
+            dynamic_friction=1.0,
+            restitution=0.0,
+        ),
+        debug_vis=False,
+    )
+    
+    # Robot
+    # Replace with your procedural robot USD path if generating offline,
+    # or use the standard master USD for runtime randomization
+    robot: ArticulationCfg = ROBOT_CFG.replace(prim_path="/World/envs/env_.*/Robot")
+    robot.init_state.pos = (0.0, 0.0, 0.85)
+    
+    # Sensors
+    contact_sensor: ContactSensorCfg = ContactSensorCfg(
+        prim_path="/World/envs/env_.*/Robot/.*", 
+        history_length=3, 
+        update_period=0.005, 
+        track_air_time=True
+    )
+
+    sky_light = AssetBaseCfg(
+        prim_path="/World/skyLight",
+        spawn=sim_utils.DomeLightCfg(
+            intensity=750.0,
+            texture_file=f"{ISAAC_NUCLEUS_DIR}/Materials/Textures/Skies/PolyHaven/kloofendal_43d_clear_puresky_4k.hdr",
+        ),
+    )
+
+@configclass
+class BaseEnvCfg(DirectRLEnvCfg):
+    decimation = 4
+    sim: SimulationCfg = SimulationCfg(
+        dt=1./200,
+        render_interval=decimation,
+        physics_material=sim_utils.RigidBodyMaterialCfg(
+            friction_combine_mode="multiply",
+            restitution_combine_mode="multiply",
+            static_friction=1.0,
+            dynamic_friction=1.0,
+            restitution=0.0,
+        ),
+    )
+
+    scene: SceneCfg = SceneCfg(
+        num_envs=2048, # Supports large batch
+        env_spacing=4.0,
+        replicate_physics=True,
+    )
+
+    seed = -1
+    episode_length_s = 20.0
+    action_space = 32
+    actor_critic_obs = ActorCriticObservationCfg()
+    observation_space = 0 # Placeholder
+    state_space = 0       # Placeholder
+
+    action_noise_model: NoiseModelCfg = NoiseModelCfg(
+        noise_cfg=UniformNoiseCfg(operation="add", n_min=-0.02, n_max=0.02)
+    )
+
+    events = EventCfg()
+    reward: RewardCfg = RewardCfg()
+    commands: CommandsCfg = CommandsCfg()
+    terminations: TerminationsCfg = TerminationsCfg()
+    segment_rewards = ["^R0.*", "^R1.*"]
+    
+    control: ControlCfg = ControlCfg(
+        control_type="position",
+        clip_actions=10.0,
+        action_scale=0.25,
+        action_delay=ActionDelayCfg(enable=True, params={"max_delay": 3, "min_delay": 0})
+    )
+    
+    # Add your specific keyboard callback
+    keyboard: KeyboardCallbacksCfg = KeyboardCallbacksCfg()
+    keyboard.callbacks.append("T")
+
+@configclass
+class ActorCriticNetworkCfg(NetworkCfg):
+    @configclass
+    class ActorNet:
+        hidden_dim = 256 # Increased for generalist policy
+        num_heads = 4
+        num_blocks = 2
+    @configclass
+    class CriticNet:
+        hidden_dim = 256
+        num_heads = 4
+        num_blocks = 2
+    
+    # obs = BaseEnvCfg().actor_critic_obs
+    obs = ActorCriticObservationCfg()
+    net = {"actor": ActorNet(), "critic": CriticNet()}
+
+@configclass
+class BaseEnvRLCfg(BaseRlOnPolicyRunnerCfg):
+    num_steps_per_env = 24
+    max_iterations = 50000
+    save_interval = 200
+    experiment_name = "base.o1.generalist"
+    empirical_normalization = True # Recommended for variable robots
+    obs_groups = {"policy": ActorCriticNetworkCfg().obs.actor, "critic": ActorCriticNetworkCfg().obs.critic}
+    policy = BaseRlPpoActorCriticCfg(
+        class_name="ActorCriticC1", # Transformer-based policy
+        init_noise_std=1.0,
+        actor_critic_cfg=ActorCriticNetworkCfg(),
+    )
+    algorithm = BaseRlPpoAlgorithmCfg(
+        class_name="PPO",
+        value_loss_coef=1.0,
+        use_clipped_value_loss=True,
+        clip_param=0.2,
+        entropy_coef=0.01,
+        num_learning_epochs=5,
+        num_mini_batches=4,
+        learning_rate=1.0e-4,
+        schedule="adaptive",
+        gamma=0.99,
+        lam=0.95,
+        desired_kl=0.01,
+        max_grad_norm=1.0,
+    )
